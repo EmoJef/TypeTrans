@@ -1,0 +1,4 @@
+uiautomation
+pystray
+pillow
+pyinstaller

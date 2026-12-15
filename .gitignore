@@ -1,0 +1,11 @@
+# build output
+build/
+dist/
+*.spec
+__pycache__/
+*.pyc
+
+# local files that may hold secrets or personal data
+config.json
+*.log
+@AutomationLog.txt
