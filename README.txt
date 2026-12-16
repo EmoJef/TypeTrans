@@ -33,7 +33,10 @@ TypeTrans 使用说明
 
 托盘图标
   任务栏右下角的"译"字图标：绿色 = 正在翻译，灰色 = 已暂停（没看到就点 ^ 展开隐藏图标）
-  双击或右键 → 设置…：改目标语言、API Key、热键、弹窗样式等，保存后自动重启生效
+  双击或右键 → 设置…：改模型服务、目标语言、API Key、热键、弹窗样式等，保存后自动重启生效
+  右键 → 模型：在 DeepSeek / OpenAI / Anthropic (Claude) 之间切换，立即生效不用重启
+  设置里的「获取模型列表」：用你的 Key 查出能用的模型，下拉选择；「用推荐」填入便宜又快的模型
+    推荐：DeepSeek deepseek-flash，OpenAI gpt-4o-mini，Claude claude-haiku-5-5
   右键菜单还有：暂停/继续翻译、打开 config.json、退出
 
 启用 / 暂停
@@ -59,7 +62,10 @@ config.json 常用项
   max_chars         整段翻译的字数上限
   exclude_processes 不监听的程序（密码管理器等），填进程名
   popup             弹窗宽度、字号、透明度
-  provider          模型接口，默认 DeepSeek；任何 OpenAI 兼容接口都能换
+  providers         三个模型服务（deepseek / openai / anthropic），各自的 base_url、model、api_key
+  active_provider   当前使用哪个，默认 deepseek
+                    Anthropic 的 api_key 留空时，用环境变量 ANTHROPIC_API_KEY 或 ant auth login 的登录
+                    旧版 config.json 里的 provider 会自动并入 deepseek，不用重填
 
 已知限制
 - 拼音还没上屏时读不到，字上屏后才翻。

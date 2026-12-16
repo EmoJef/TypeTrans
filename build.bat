@@ -9,14 +9,14 @@ if errorlevel 1 (
   exit /b 1
 )
 echo [2/3] 安装依赖 PyInstaller 和 uiautomation...
-python -m pip install --upgrade pyinstaller uiautomation pystray pillow
+python -m pip install --upgrade pyinstaller uiautomation pystray pillow anthropic
 if errorlevel 1 (
   echo 安装依赖失败，请检查网络。
   pause
   exit /b 1
 )
 echo [3/3] 打包...
-python -m PyInstaller --onefile --noconsole --name TypeTrans --collect-all uiautomation --collect-submodules comtypes --collect-submodules pystray typetrans.py
+python -m PyInstaller --onefile --noconsole --name TypeTrans --collect-all uiautomation --collect-submodules comtypes --collect-submodules pystray --collect-submodules anthropic typetrans.py
 if errorlevel 1 (
   echo 打包失败，请把上面的报错发给我。
   pause

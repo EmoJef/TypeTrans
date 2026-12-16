@@ -44,12 +44,38 @@ DEFAULT_CONFIG = {
     },
     "popup": {"width": 460, "font_size": 12, "opacity": 0.97, "pinned": None},
     "exclude_processes": ["keepass.exe", "1password.exe", "bitwarden.exe", "mstsc.exe"],
-    "provider": {
-        "base_url": "https://api.deepseek.com",
-        "api_key": "PUT-YOUR-DEEPSEEK-KEY-HERE",
-        "model": "deepseek-flash",
-        "extra_body": {"thinking": {"type": "disabled"}},
+    "active_provider": "deepseek",
+    "providers": {  # several services can be filled in; active_provider picks the one in use
+        "deepseek": {
+            "type": "openai",  # OpenAI-compatible /chat/completions
+            "base_url": "https://api.deepseek.com",
+            "api_key": "PUT-YOUR-DEEPSEEK-KEY-HERE",
+            "model": "deepseek-flash",
+            "extra_body": {"thinking": {"type": "disabled"}},
+        },
+        "openai": {
+            "type": "openai",
+            "base_url": "https://api.openai.com/v1",
+            "api_key": "",
+            "model": "gpt-4o-mini",
+        },
+        "anthropic": {
+            "type": "anthropic",  # Claude, through the official Anthropic SDK
+            "base_url": "",       # empty = the Claude API
+            "api_key": "",        # empty = ANTHROPIC_API_KEY or an `ant auth login` profile
+            "model": "claude-haiku-5-5",  # cheapest and fastest Claude; plenty for translation
+            "effort": "low",      # translation needs little thinking; keeps it quick
+        },
     },
+}
+
+PROVIDER_NAMES = {"deepseek": "DeepSeek", "openai": "OpenAI", "anthropic": "Anthropic (Claude)"}
+
+# Cheap and fast models for short translations, best first. The first one the key can use is recommended.
+RECOMMENDED = {
+    "deepseek": ["deepseek-flash", "deepseek-chat"],
+    "openai": ["gpt-4o-mini", "gpt-4.1-nano", "gpt-4.1-mini", "gpt-5-nano", "gpt-5-mini"],
+    "anthropic": ["claude-haiku-5-5", "claude-haiku-4-5", "claude-sonnet-5-5"],
 }
 
 SYSTEM_PROMPT = (
@@ -71,11 +97,37 @@ def load_config():
         cfg = json.load(f)
     merged = json.loads(json.dumps(DEFAULT_CONFIG))
     for k, v in cfg.items():
-        if isinstance(v, dict) and isinstance(merged.get(k), dict) and k != "provider":
+        if k == "providers" and isinstance(v, dict):
+            for pid, pv in v.items():  # one level deeper: keep defaults of unlisted fields
+                if isinstance(pv, dict):
+                    merged["providers"].setdefault(pid, {}).update(pv)
+        elif k == "provider":
+            continue  # old single-provider config: migrated below
+        elif isinstance(v, dict) and isinstance(merged.get(k), dict):
             merged[k].update(v)
         else:
             merged[k] = v
+    if isinstance(cfg.get("provider"), dict) and "providers" not in cfg:
+        merged["providers"]["deepseek"].update(cfg["provider"])  # earlier versions had one provider
+        merged["active_provider"] = "deepseek"
+    if merged.get("active_provider") not in merged["providers"]:
+        merged["active_provider"] = "deepseek"
+    merged["provider"] = active_provider(merged)
     return merged
+
+
+def active_provider(cfg):
+    """The provider in use, as a dict with its id (shared object, updated on switch)."""
+    pid = cfg.get("active_provider", "deepseek")
+    return dict(cfg["providers"][pid], id=pid)
+
+
+def provider_ready(p):
+    """API key filled in? (Claude may use ANTHROPIC_API_KEY or an `ant auth login` profile.)"""
+    key = resolve_key(p.get("api_key", "") or "")
+    if "PUT-YOUR" in key:
+        return False
+    return bool(key) or p.get("type") == "anthropic"
 
 
 def resolve_key(value):
@@ -143,6 +195,8 @@ def looks_like_pinyin_tail(text):
 
 
 def stream_translate(provider, text, target, cancel, on_delta, timeout=30):
+    if provider.get("type") == "anthropic":
+        return stream_translate_claude(provider, text, target, cancel, on_delta, timeout)
     body = {
         "model": provider["model"],
         "messages": [
@@ -150,9 +204,11 @@ def stream_translate(provider, text, target, cancel, on_delta, timeout=30):
             {"role": "user", "content": text},
         ],
         "stream": True,
-        "temperature": 0.2,
-        "max_tokens": 1024,
     }
+    if provider.get("id") == "openai":
+        body["max_completion_tokens"] = 1024  # newer OpenAI models reject max_tokens/temperature
+    else:
+        body.update(temperature=0.2, max_tokens=1024)
     body.update(provider.get("extra_body", {}))
     req = urllib.request.Request(
         provider["base_url"].rstrip("/") + "/chat/completions",
@@ -182,6 +238,109 @@ def stream_translate(provider, text, target, cancel, on_delta, timeout=30):
         raise RuntimeError("HTTP %s: %s" % (e.code, e.read().decode("utf-8", "ignore")[:200]))
     except urllib.error.URLError as e:
         raise RuntimeError("网络错误: %s" % e.reason)
+
+
+def list_models(provider, timeout=15):
+    """Model ids this provider's key can use (raises RuntimeError with a short reason)."""
+    if provider.get("type") == "anthropic":
+        import anthropic
+        kwargs = {"timeout": timeout, "max_retries": 1}
+        key = resolve_key(provider.get("api_key", "") or "")
+        if key:
+            kwargs["api_key"] = key
+        if provider.get("base_url"):
+            kwargs["base_url"] = provider["base_url"]
+        try:
+            ids = [m.id for m in anthropic.Anthropic(**kwargs).models.list()]
+        except anthropic.AuthenticationError:
+            raise RuntimeError("API Key 无效")
+        except anthropic.APIStatusError as e:
+            raise RuntimeError("接口错误 %s" % e.status_code)
+        except anthropic.APIConnectionError:
+            raise RuntimeError("网络错误：连不上接口")
+        except anthropic.AnthropicError as e:
+            raise RuntimeError(str(e)[:120])
+    else:
+        req = urllib.request.Request(
+            provider["base_url"].rstrip("/") + "/models",
+            headers={"Authorization": "Bearer " + resolve_key(provider.get("api_key", ""))})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                ids = [m["id"] for m in json.load(resp).get("data", [])]
+        except urllib.error.HTTPError as e:
+            raise RuntimeError("API Key 无效" if e.code == 401 else "接口错误 %s" % e.code)
+        except (urllib.error.URLError, OSError) as e:
+            raise RuntimeError("网络错误：%s" % getattr(e, "reason", e))
+        except (ValueError, KeyError, TypeError):
+            raise RuntimeError("接口返回的格式看不懂")
+        if provider.get("id") == "openai":  # drop embedding / audio / image models
+            skip = ("embedding", "audio", "realtime", "tts", "transcribe", "whisper", "image",
+                    "dall-e", "search", "moderation", "codex", "computer")
+            ids = [i for i in ids if re.match(r"(gpt-|o\d|chatgpt)", i) and not any(k in i for k in skip)]
+    rec = RECOMMENDED.get(provider.get("id"), [])
+    return sorted(set(ids), key=lambda i: (rec.index(i) if i in rec else len(rec), i))
+
+
+def recommend_model(pid, available=None):
+    """The cheap and fast pick; limited to `available` when the key's model list is known."""
+    for m in RECOMMENDED.get(pid, []):
+        if available is None or m in available:
+            return m
+    return None
+
+
+# Claude models that accept server-side refusal fallbacks (re-run on another model if declined)
+_FALLBACK_MODELS = ("claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5")
+
+
+def stream_translate_claude(provider, text, target, cancel, on_delta, timeout=30):
+    """Translate with Claude through the official Anthropic SDK, streaming the text."""
+    import anthropic
+    kwargs = {"timeout": timeout, "max_retries": 1}
+    key = resolve_key(provider.get("api_key", "") or "")
+    if key:
+        kwargs["api_key"] = key  # else: ANTHROPIC_API_KEY or an `ant auth login` profile
+    if provider.get("base_url"):
+        kwargs["base_url"] = provider["base_url"]
+    model = provider.get("model") or "claude-opus-5-5"
+    req = {
+        "model": model,
+        "max_tokens": 16000,
+        "system": SYSTEM_PROMPT.format(target=target),
+        "messages": [{"role": "user", "content": text}],
+    }
+    if re.match(r"claude-(opus|sonnet|haiku|fable|mythos)-5", model) and provider.get("effort"):
+        req["output_config"] = {"effort": provider["effort"]}
+    try:
+        client = anthropic.Anthropic(**kwargs)
+        if model in _FALLBACK_MODELS:
+            stream_ctx = client.beta.messages.stream(
+                betas=["server-side-fallback-2026-07-01"], fallbacks="default", **req)
+        else:
+            stream_ctx = client.messages.stream(**req)
+        with stream_ctx as stream:
+            for piece in stream.text_stream:
+                if cancel.is_set():
+                    return
+                if piece:
+                    on_delta(piece)
+            final = stream.get_final_message()
+        if final.stop_reason == "refusal":
+            raise RuntimeError("Claude 拒绝翻译这段内容")
+    except anthropic.AuthenticationError:
+        raise RuntimeError("Anthropic API Key 无效（托盘 → 设置… 里检查）")
+    except anthropic.PermissionDeniedError:
+        raise RuntimeError("这个 API Key 没有权限使用 %s" % model)
+    except anthropic.NotFoundError:
+        raise RuntimeError("找不到模型 %s，请检查模型名" % model)
+    except anthropic.RateLimitError:
+        raise RuntimeError("请求太频繁或额度不足，稍后再试")
+    except anthropic.APIStatusError as e:
+        raise RuntimeError("Claude 接口错误 %s: %s" % (e.status_code, str(e.message)[:200]))
+    except anthropic.APIConnectionError:
+        raise RuntimeError("网络错误：连不上 Claude 接口")
+    except anthropic.AnthropicError as e:  # e.g. no API key and no `ant auth login` profile
+        raise RuntimeError("Claude 未配置好：%s" % str(e)[:200])
 
 
 def parse_hotkey(spec):
@@ -660,7 +819,7 @@ def make_tray_image(paused=False):
     return img
 
 
-def tray_thread(kb, events, holder):
+def tray_thread(kb, events, holder, cfg):
     """Notification-area icon. Menu actions go to the UI thread as events."""
     try:
         import pystray
@@ -668,8 +827,18 @@ def tray_thread(kb, events, holder):
         events.put(("notice", "托盘图标不可用（缺少 pystray），设置请直接编辑 config.json"))
         return
     item, menu = pystray.MenuItem, pystray.Menu
+
+    def pick(pid):
+        return lambda: events.put(("tray", "provider", pid))
+
+    def is_active(pid):
+        return lambda _item: cfg.get("active_provider") == pid
+
+    models = menu(*[item(PROVIDER_NAMES[pid], pick(pid), checked=is_active(pid), radio=True)
+                    for pid in ("deepseek", "openai", "anthropic")])
     icon = pystray.Icon("TypeTrans", make_tray_image(kb["paused"]), tray_title(kb["paused"]), menu(
         item("设置…", lambda: events.put(("tray", "settings")), default=True),
+        item("模型", models),
         item(lambda _: "继续翻译" if kb["paused"] else "暂停翻译",
              lambda: events.put(("hotkey", "pause"))),
         item("打开 config.json", lambda: os.startfile(CONFIG_PATH)),
@@ -728,7 +897,7 @@ def run_app(cfg):
     threading.Thread(target=hotkey_thread, args=(cfg["hotkeys"], events), daemon=True).start()
     threading.Thread(target=keyboard_hook_thread, args=(kb, events), daemon=True).start()
     tray = {}
-    threading.Thread(target=tray_thread, args=(kb, events, tray), daemon=True).start()
+    threading.Thread(target=tray_thread, args=(kb, events, tray, cfg), daemon=True).start()
 
     provider = cfg["provider"]
     max_chars = int(cfg.get("max_chars", 600))
@@ -1185,7 +1354,36 @@ def run_app(cfg):
 
     settings_win = [None]
 
-    def open_settings():
+    def switch_provider(pid):
+        if pid == cfg.get("active_provider"):
+            return
+        p = dict(cfg["providers"][pid], id=pid)
+        if not provider_ready(p):
+            toast("%s 还没填 API Key，请在设置里填写" % PROVIDER_NAMES[pid], 4)
+            open_settings(pid)
+            return
+        cfg["active_provider"] = pid
+        provider.clear()
+        provider.update(p)  # the next translation uses it; no restart needed
+        try:
+            with open(CONFIG_PATH, encoding="utf-8") as f:
+                raw = json.load(f)
+            raw["active_provider"] = pid
+            if "providers" not in raw:  # old single-provider file: write the new layout
+                raw.pop("provider", None)
+                raw["providers"] = cfg["providers"]
+            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+                json.dump(raw, f, ensure_ascii=False, indent=2)
+        except Exception:  # noqa: BLE001
+            pass
+        if tray.get("icon"):
+            try:
+                tray["icon"].update_menu()
+            except Exception:  # noqa: BLE001
+                pass
+        toast("已切换到 %s（%s）" % (PROVIDER_NAMES[pid], p.get("model", "")))
+
+    def open_settings(focus_pid=None):
         from tkinter import ttk
         if settings_win[0] is not None and settings_win[0].winfo_exists():
             settings_win[0].deiconify()
@@ -1200,14 +1398,114 @@ def run_app(cfg):
         win.attributes("-topmost", True)
         frm = ttk.Frame(win, padding=14)
         frm.pack(fill="both", expand=True)
-        prov, hk, pp = cfg["provider"], cfg["hotkeys"], cfg["popup"]
+        hk, pp = cfg["hotkeys"], cfg["popup"]
+        pids = ["deepseek", "openai", "anthropic"]
+
+        # --- model services: which one is in use + one tab per service
+        top = ttk.Frame(frm)
+        top.grid(row=0, column=0, columnspan=2, sticky="we")
+        ttk.Label(top, text="当前使用的模型服务").pack(side="left", padx=(0, 10))
+        active_var = tk.StringVar(value=PROVIDER_NAMES[cfg.get("active_provider", "deepseek")])
+        ttk.Combobox(top, textvariable=active_var, state="readonly", width=22,
+                     values=[PROVIDER_NAMES[x] for x in pids]).pack(side="left")
+        book = ttk.Notebook(frm)
+        book.grid(row=1, column=0, columnspan=2, sticky="we", pady=(8, 10))
+        prov_vars = {}
+        hints = {
+            "deepseek": "DeepSeek 开放平台的 API Key（platform.deepseek.com）",
+            "openai": "OpenAI 的 API Key（platform.openai.com）；也可填其他兼容 OpenAI 格式的接口",
+            "anthropic": "Claude 的 API Key（platform.claude.com）。留空则用环境变量\n"
+                         "ANTHROPIC_API_KEY 或 ant auth login 的登录；接口地址留空即官方接口",
+        }
+        for pid in pids:
+            pv = cfg["providers"][pid]
+            tab = ttk.Frame(book, padding=10)
+            book.add(tab, text=PROVIDER_NAMES[pid])
+            vs = {}
+            for r, (label, key, secret) in enumerate([("接口地址 base_url", "base_url", False),
+                                                       ("模型 model", "model", False),
+                                                       ("API Key", "api_key", True)]):
+                ttk.Label(tab, text=label).grid(row=r, column=0, sticky="w", pady=3, padx=(0, 10))
+                v = tk.StringVar(value=str(pv.get(key, "") or ""))
+                if key == "model":  # pick from the list, or type any model name
+                    box = ttk.Combobox(tab, textvariable=v, width=42,
+                                       values=list(dict.fromkeys([v.get()] + RECOMMENDED[pid])))
+                    box.grid(row=r, column=1, sticky="we", pady=3)
+                else:
+                    ttk.Entry(tab, textvariable=v, width=44, show="•" if secret else "").grid(
+                        row=r, column=1, sticky="we", pady=3)
+                vs[key] = v
+            rec_row = ttk.Frame(tab)
+            rec_row.grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
+            rec_lbl = ttk.Label(rec_row, text="推荐（便宜又快）：%s" % recommend_model(pid), foreground="#16a34a")
+            rec_lbl.pack(side="left")
+
+            def use_rec(pid=pid, vs=vs, box=box):
+                m = recommend_model(pid, box.cget("values") if getattr(box, "fetched", False) else None)
+                if m:
+                    vs["model"].set(m)
+
+            def fetch(pid=pid, vs=vs, box=box, rec_lbl=rec_lbl, fetch_btn=None):
+                p = dict(cfg["providers"][pid], id=pid, **{k: v.get().strip() for k, v in vs.items()})
+                if not provider_ready(p):
+                    rec_lbl.config(text="⚠ 先填 API Key 才能获取模型列表", foreground="#dc2626")
+                    return
+                rec_lbl.config(text="正在获取模型列表…", foreground="#6b7280")
+
+                def work():
+                    try:
+                        ids = list_models(p)
+                        def done():
+                            if not box.winfo_exists():
+                                return
+                            box.configure(values=ids)
+                            box.fetched = True
+                            m = recommend_model(pid, ids)
+                            rec_lbl.config(text=("共 %d 个模型，推荐（便宜又快）：%s" % (len(ids), m)) if m
+                                           else "共 %d 个模型，点下拉框选择" % len(ids), foreground="#16a34a")
+                    except Exception as e:  # noqa: BLE001
+                        def done(e=e):
+                            if rec_lbl.winfo_exists():
+                                rec_lbl.config(text="⚠ 获取失败：%s（可以手动填模型名）" % str(e)[:60],
+                                               foreground="#dc2626")
+                    root.after(0, done)
+                threading.Thread(target=work, daemon=True).start()
+
+            ttk.Button(tab, text="获取模型列表", command=fetch).grid(row=1, column=2, padx=(6, 0))
+            ttk.Button(rec_row, text="用推荐", command=use_rec).pack(side="left", padx=(8, 0))
+            ttk.Label(tab, text=hints[pid], foreground="#6b7280").grid(
+                row=3, column=0, columnspan=2, sticky="w", pady=(2, 6))
+            result = ttk.Label(tab, text="", foreground="#6b7280")
+            result.grid(row=4, column=1, sticky="w")
+
+            def run_test(pid=pid, vs=vs, result=result):
+                p = dict(cfg["providers"][pid], id=pid,
+                         **{k: v.get().strip() for k, v in vs.items()})
+                if not provider_ready(p):
+                    result.config(text="⚠ 先填 API Key", foreground="#dc2626")
+                    return
+                result.config(text="测试中…", foreground="#6b7280")
+                out = []
+
+                def work():
+                    t0 = time.monotonic()
+                    try:
+                        stream_translate(p, "你好，测试一下。", "English", threading.Event(), out.append, timeout=60)
+                        msg_ = ("✓ %.1f 秒：%s" % (time.monotonic() - t0, "".join(out).strip()[:40]), "#16a34a")
+                    except Exception as e:  # noqa: BLE001
+                        msg_ = ("⚠ %s" % str(e)[:80], "#dc2626")
+                    root.after(0, lambda: result.winfo_exists() and result.config(text=msg_[0], foreground=msg_[1]))
+                threading.Thread(target=work, daemon=True).start()
+
+            ttk.Button(tab, text="测试", command=run_test).grid(row=4, column=0, sticky="w")
+            prov_vars[pid] = vs
+        book.select(pids.index(focus_pid or cfg.get("active_provider", "deepseek")))
+
+        # --- everything else
         fields = [  # (label, initial value, kind)
             ("翻译成", cfg.get("target", "English"), "str"),
             ("停笔多久后翻译（毫秒）", cfg.get("debounce_ms", 500), "int"),
             ("整段翻译字数上限", cfg.get("max_chars", 600), "int"),
-            ("接口地址 base_url", prov.get("base_url", ""), "str"),
-            ("模型 model", prov.get("model", ""), "str"),
-            ("API Key", prov.get("api_key", ""), "secret"),
             ("热键：替换", hk["replace"], "hotkey"),
             ("热键：复制", hk["copy"], "hotkey"),
             ("热键：暂停/继续", hk["pause"], "hotkey"),
@@ -1217,61 +1515,75 @@ def run_app(cfg):
             ("弹窗不透明度（0.3-1）", pp.get("opacity", 0.97), "float"),
             ("不监听的程序（逗号分隔）", ", ".join(cfg.get("exclude_processes", [])), "str"),
         ]
+        R = 2  # first grid row after the model block
         vars_ = []
         for row, (label, value, kind) in enumerate(fields):
-            ttk.Label(frm, text=label).grid(row=row, column=0, sticky="w", pady=3, padx=(0, 10))
+            ttk.Label(frm, text=label).grid(row=R + row, column=0, sticky="w", pady=3, padx=(0, 10))
             v = tk.StringVar(value=str(value))
-            ttk.Entry(frm, textvariable=v, width=40, show="•" if kind == "secret" else "").grid(
-                row=row, column=1, sticky="we", pady=3)
+            ttk.Entry(frm, textvariable=v, width=40).grid(row=R + row, column=1, sticky="we", pady=3)
             vars_.append(v)
+        n = R + len(fields)
         enter_var = tk.BooleanVar(value=bool(cfg.get("enter_to_replace", True)))
         ttk.Checkbutton(frm, text="空格+回车 把中文换成英文（直接回车发原文）", variable=enter_var).grid(
-            row=len(fields), column=0, columnspan=2, sticky="w", pady=(8, 4))
+            row=n, column=0, columnspan=2, sticky="w", pady=(8, 4))
         spacep_var = tk.BooleanVar(value=bool(cfg.get("space_p_toggle", True)))
         ttk.Checkbutton(frm, text="按住空格约 0.3 秒再按 P：切换启用 / 暂停", variable=spacep_var).grid(
-            row=len(fields) + 1, column=0, columnspan=2, sticky="w")
+            row=n + 1, column=0, columnspan=2, sticky="w")
         debug_var = tk.BooleanVar(value=bool(cfg.get("debug_log", False)))
         ttk.Checkbutton(frm, text="记录诊断日志 typetrans.log（只记判断过程，不记文字内容）",
-                        variable=debug_var).grid(row=len(fields) + 2, column=0, columnspan=2, sticky="w")
+                        variable=debug_var).grid(row=n + 2, column=0, columnspan=2, sticky="w")
         msg = ttk.Label(frm, text="保存后 TypeTrans 会自动重启以应用设置。", foreground="#6b7280")
-        msg.grid(row=len(fields) + 3, column=0, columnspan=2, sticky="w", pady=(4, 8))
+        msg.grid(row=n + 3, column=0, columnspan=2, sticky="w", pady=(4, 8))
 
         def save():
             vals = [v.get().strip() for v in vars_]
+            active = next(x for x in pids if PROVIDER_NAMES[x] == active_var.get())
+            chosen = dict(cfg["providers"][active], id=active,
+                          **{k: v.get().strip() for k, v in prov_vars[active].items()})
             try:
-                ints = {i: int(vals[i]) for i in (1, 2, 10, 11)}
-                opacity = float(vals[12])
+                if not provider_ready(chosen):
+                    raise ValueError("当前使用的 %s 还没填 API Key" % PROVIDER_NAMES[active])
+                if not chosen["model"]:
+                    raise ValueError("当前使用的 %s 还没填模型名" % PROVIDER_NAMES[active])
+                if chosen.get("type") != "anthropic" and not chosen["base_url"]:
+                    raise ValueError("当前使用的 %s 还没填接口地址" % PROVIDER_NAMES[active])
+                ints = {i: int(vals[i]) for i in (1, 2, 7, 8)}
+                opacity = float(vals[9])
                 if not 0.3 <= opacity <= 1:
                     raise ValueError("不透明度要在 0.3 到 1 之间")
-                for i in (6, 7, 8, 9):
+                for i in (3, 4, 5, 6):
                     parse_hotkey(vals[i])
             except ValueError as e:
-                msg.config(text="⚠ %s" % (e if "热键" in str(e) or "不透明" in str(e) else "数字格式不对"),
-                           foreground="#dc2626")
+                known = any(w in str(e) for w in ("热键", "不透明", "还没填"))
+                msg.config(text="⚠ %s" % (e if known else "数字格式不对"), foreground="#dc2626")
                 return
             try:
                 with open(CONFIG_PATH, encoding="utf-8") as f:
                     raw = json.load(f)  # keep keys this window does not show (extra_body ...)
             except Exception:  # noqa: BLE001
                 raw = json.loads(json.dumps(cfg))
+            raw.pop("provider", None)  # old single-provider layout
+            raw.pop("providers", None)
+            raw["providers"] = json.loads(json.dumps(cfg["providers"]))
+            for pid in pids:
+                raw["providers"][pid].update({k: v.get().strip() for k, v in prov_vars[pid].items()})
+            raw["active_provider"] = active
             raw["target"] = vals[0] or "English"
             raw["debounce_ms"], raw["max_chars"] = ints[1], ints[2]
             raw["enter_to_replace"] = bool(enter_var.get())
             raw["debug_log"] = bool(debug_var.get())
             raw["space_p_toggle"] = bool(spacep_var.get())
-            p = raw.setdefault("provider", {})
-            p.update(base_url=vals[3], model=vals[4], api_key=vals[5])
-            raw.setdefault("hotkeys", {}).update(replace=vals[6].lower(), copy=vals[7].lower(),
-                                                 pause=vals[8].lower(), quit=vals[9].lower())
-            raw.setdefault("popup", {}).update(width=ints[10], font_size=ints[11], opacity=opacity)
-            raw["exclude_processes"] = [s.strip() for s in vals[13].split(",") if s.strip()]
+            raw.setdefault("hotkeys", {}).update(replace=vals[3].lower(), copy=vals[4].lower(),
+                                                 pause=vals[5].lower(), quit=vals[6].lower())
+            raw.setdefault("popup", {}).update(width=ints[7], font_size=ints[8], opacity=opacity)
+            raw["exclude_processes"] = [s.strip() for s in vals[10].split(",") if s.strip()]
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
                 json.dump(raw, f, ensure_ascii=False, indent=2)
             restart_self()
             quit_app()
 
         btns = ttk.Frame(frm)
-        btns.grid(row=len(fields) + 4, column=0, columnspan=2, sticky="e")
+        btns.grid(row=n + 4, column=0, columnspan=2, sticky="e")
         ttk.Button(btns, text="打开 config.json", command=lambda: os.startfile(CONFIG_PATH)).pack(side="left", padx=4)
         ttk.Button(btns, text="取消", command=win.destroy).pack(side="left", padx=4)
         ttk.Button(btns, text="保存并重启", command=save).pack(side="left", padx=4)
@@ -1335,6 +1647,8 @@ def run_app(cfg):
                         return
                 elif kind == "tray" and ev[1] == "settings":
                     open_settings()
+                elif kind == "tray" and ev[1] == "provider":
+                    switch_provider(ev[2])
                 elif kind == "log":
                     dlog(ev[1])
                 elif kind == "erase":  # spaces typed while holding Space for Space+P
@@ -1387,9 +1701,11 @@ def main():
             None, "已生成配置文件：\n%s\n\n请用记事本打开，填入 DeepSeek 的 API Key 后重新运行。" % CONFIG_PATH,
             "TypeTrans", 0x40)
         return
-    if "PUT-YOUR" in cfg["provider"].get("api_key", ""):
+    if not provider_ready(cfg["provider"]):
         ctypes.windll.user32.MessageBoxW(
-            None, "config.json 里还没有填 API Key（旧版配置请删掉 config.json 让它重新生成）。",
+            None, "config.json 里当前使用的模型服务（%s）还没有填 API Key。\n\n"
+                  "用记事本打开 config.json，在 providers 里填好 api_key 后重新运行。"
+                  % PROVIDER_NAMES.get(cfg["provider"]["id"], cfg["provider"]["id"]),
             "TypeTrans", 0x30)
         return
     k32 = ctypes.windll.kernel32
