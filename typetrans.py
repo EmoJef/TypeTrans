@@ -61,7 +61,7 @@ DEFAULT_CONFIG = {
         },
         "anthropic": {
             "type": "anthropic",  # Claude, through the official Anthropic SDK
-            "base_url": "",       # empty = the Claude API
+            "base_url": "https://api.anthropic.com",
             "api_key": "",        # empty = ANTHROPIC_API_KEY or an `ant auth login` profile
             "model": "claude-haiku-5-5",  # cheapest and fastest Claude; plenty for translation
             "effort": "low",      # translation needs little thinking; keeps it quick
@@ -110,6 +110,8 @@ def load_config():
     if isinstance(cfg.get("provider"), dict) and "providers" not in cfg:
         merged["providers"]["deepseek"].update(cfg["provider"])  # earlier versions had one provider
         merged["active_provider"] = "deepseek"
+    if not merged["providers"]["anthropic"].get("base_url"):  # saved empty by v1.1.0
+        merged["providers"]["anthropic"]["base_url"] = DEFAULT_CONFIG["providers"]["anthropic"]["base_url"]
     if merged.get("active_provider") not in merged["providers"]:
         merged["active_provider"] = "deepseek"
     merged["provider"] = active_provider(merged)
@@ -1415,7 +1417,7 @@ def run_app(cfg):
             "deepseek": "DeepSeek 开放平台的 API Key（platform.deepseek.com）",
             "openai": "OpenAI 的 API Key（platform.openai.com）；也可填其他兼容 OpenAI 格式的接口",
             "anthropic": "Claude 的 API Key（platform.claude.com）。留空则用环境变量\n"
-                         "ANTHROPIC_API_KEY 或 ant auth login 的登录；接口地址留空即官方接口",
+                         "ANTHROPIC_API_KEY 或 ant auth login 的登录",
         }
         for pid in pids:
             pv = cfg["providers"][pid]
